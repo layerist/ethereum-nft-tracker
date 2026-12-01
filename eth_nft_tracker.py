@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
 """
-NFT Scanner v8 — crash-safe asynchronous Etherscan V2 scanner.
+NFT Scanner v9 — crash-safe asynchronous Etherscan V2 scanner.
 
 Scans confirmed blocks, extracts top-level transaction participants, requests
 recent ERC-721 transfers for those addresses, and appends newly discovered NFT
 contract addresses to a text file.
 
-Notable reliability/performance improvements:
+Notable v9 improvements:
+- Keeps invalid checkpoints in place so every restart fails safely.
+- Locks both the checkpoint and output, including across different checkpoints.
+- Validates complete API payloads inside the retry loop and avoids post-cooldown bursts.
+- Bounds graceful shutdown (SHUTDOWN_GRACE_PERIOD, default 60 seconds).
+- Waits for filesystem operations to finish before releasing locks on cancellation.
+- Revalidates the canonical batch tip before committing when verification is enabled.
+
+Earlier reliability/performance improvements:
 - Refuses concurrent scanner instances sharing a checkpoint.
 - Interrupts a full producer queue when shutdown is requested.
 - Preserves complete contract lines when appending to a file missing a newline.
@@ -51,6 +59,7 @@ Useful variables:
     NFT_TX_PAGES=1
     EMPTY_WALLET_CACHE_TTL=3600
     VERIFY_CHECKPOINT_HASH=true
+    SHUTDOWN_GRACE_PERIOD=60
 """
 
 from __future__ import annotations
@@ -61,17 +70,18 @@ import logging
 import math
 import os
 import random
+import re
 import signal
 import sys
 import tempfile
 from collections import OrderedDict
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from time import monotonic
-from typing import Any, Iterable, Iterator, Mapping, Optional
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 from urllib.parse import urlparse
 
 import aiohttp
@@ -79,6 +89,7 @@ import aiohttp
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 PLACEHOLDER_KEYS = {"", "your_etherscan_api_key", "changeme", "none", "null"}
+HEX_DIGITS = re.compile(r"[0-9a-f]+")
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +144,7 @@ def env_keys(name: str) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    api_keys: tuple[str, ...]
+    api_keys: tuple[str, ...] = field(repr=False)
     chain_id: int = 1
     base_url: str = "https://api.etherscan.io/v2/api"
 
@@ -166,6 +177,7 @@ class Config:
     empty_wallet_cache_ttl: float = 3600.0
     write_buffer_size: int = 500
     stats_interval: float = 30.0
+    shutdown_grace_period: float = 60.0
 
     api_key_cooldown_sec: float = 30.0
     start_block: int = 0
@@ -173,7 +185,7 @@ class Config:
     verify_checkpoint_hash: bool = True
 
     log_level: str = "INFO"
-    user_agent: str = "NFTScanner/8.0 (+aiohttp; Etherscan-V2)"
+    user_agent: str = "NFTScanner/9.0 (+aiohttp; Etherscan-V2)"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -218,6 +230,9 @@ class Config:
             ),
             write_buffer_size=env_int("WRITE_BUFFER_SIZE", defaults.write_buffer_size),
             stats_interval=env_float("STATS_INTERVAL", defaults.stats_interval),
+            shutdown_grace_period=env_float(
+                "SHUTDOWN_GRACE_PERIOD", defaults.shutdown_grace_period
+            ),
             api_key_cooldown_sec=env_float(
                 "API_KEY_COOLDOWN_SEC", defaults.api_key_cooldown_sec
             ),
@@ -268,6 +283,7 @@ class Config:
             "CONNECT_TIMEOUT": self.connect_timeout,
             "BLOCK_POLL_INTERVAL": self.block_poll_interval,
             "STATS_INTERVAL": self.stats_interval,
+            "SHUTDOWN_GRACE_PERIOD": self.shutdown_grace_period,
             "API_KEY_COOLDOWN_SEC": self.api_key_cooldown_sec,
         }
         for name, value in finite_positive.items():
@@ -280,8 +296,6 @@ class Config:
         }.items():
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and >= 0")
-        if self.request_timeout <= 0 or self.connect_timeout <= 0:
-            raise ValueError("REQUEST_TIMEOUT and CONNECT_TIMEOUT must be > 0")
         if self.connect_timeout > self.request_timeout:
             raise ValueError("CONNECT_TIMEOUT must be <= REQUEST_TIMEOUT")
         if self.empty_wallet_cache_size < 0:
@@ -291,12 +305,27 @@ class Config:
         if self.max_backoff < self.min_backoff:
             raise ValueError("Backoff values are invalid")
 
-        # A checkpoint must never be overwritten with newline-delimited contracts.
+        # Include the lock files: a user-supplied path must not overwrite an
+        # advisory lock or alias the checkpoint via a hard link.
         checkpoint_path = self.checkpoint_file.resolve()
-        if checkpoint_path in {
-            self.output_file.resolve(), self.known_contracts_file.resolve()
-        }:
+        output_path = self.output_file.resolve()
+        known_path = self.known_contracts_file.resolve()
+        lock_paths = [instance_lock_path(p) for p in (checkpoint_path, output_path)]
+        # Two hard-linked paths to the same mutable file have different lock
+        # names. Refuse them rather than claim cross-process exclusion.
+        for path in (checkpoint_path, output_path):
+            try:
+                if path.stat().st_nlink > 1 and path.is_file():
+                    raise ValueError(f"Mutable scanner file must not have hard links: {path}")
+            except FileNotFoundError:
+                pass
+        if paths_alias(checkpoint_path, output_path) or paths_alias(checkpoint_path, known_path):
             raise ValueError("CHECKPOINT_FILE must differ from contract files")
+        for lock_path in lock_paths:
+            if any(paths_alias(lock_path, p) for p in (checkpoint_path, output_path, known_path)):
+                raise ValueError(f"Scanner lock path collides with a data file: {lock_path}")
+        if paths_alias(*lock_paths):
+            raise ValueError("Checkpoint and output lock paths must differ")
 
         level = getattr(logging, self.log_level, None)
         if not isinstance(level, int):
@@ -324,11 +353,7 @@ def normalize_address(value: Any) -> Optional[str]:
     value = value.strip().lower()
     if len(value) != 42 or not value.startswith("0x") or value == ZERO_ADDRESS:
         return None
-    try:
-        int(value[2:], 16)
-    except ValueError:
-        return None
-    return value
+    return value if HEX_DIGITS.fullmatch(value, 2) else None
 
 
 def normalize_hash(value: Any) -> Optional[str]:
@@ -337,11 +362,13 @@ def normalize_hash(value: Any) -> Optional[str]:
     value = value.strip().lower()
     if len(value) != 66 or not value.startswith("0x"):
         return None
-    try:
-        int(value[2:], 16)
-    except ValueError:
+    return value if HEX_DIGITS.fullmatch(value, 2) else None
+
+
+def parse_hex_quantity(value: Any) -> Optional[int]:
+    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", value):
         return None
-    return value
+    return int(value[2:], 16)
 
 
 def utc_now_iso() -> str:
@@ -458,19 +485,30 @@ class APIKeyManager:
         self.cursor = 0
         self.lock = asyncio.Lock()
 
-    async def acquire(self) -> str:
+    async def wait_ready(self) -> None:
         while True:
             async with self.lock:
-                now = monotonic()
-                for _ in range(len(self.keys)):
-                    key = self.keys[self.cursor]
-                    self.cursor = (self.cursor + 1) % len(self.keys)
-                    if self.cooldowns[key] <= now:
-                        return key
-
-                next_ready = min(self.cooldowns.values())
-                delay = max(0.05, next_ready - now)
+                delay = min(self.cooldowns.values()) - monotonic()
+                if delay <= 0:
+                    return
             await asyncio.sleep(delay)
+
+    async def try_acquire(self) -> Optional[str]:
+        async with self.lock:
+            now = monotonic()
+            for _ in range(len(self.keys)):
+                key = self.keys[self.cursor]
+                self.cursor = (self.cursor + 1) % len(self.keys)
+                if self.cooldowns[key] <= now:
+                    return key
+            return None
+
+    async def acquire(self) -> str:
+        while True:
+            await self.wait_ready()
+            key = await self.try_acquire()
+            if key is not None:
+                return key
 
     async def cooldown(self, key: str, seconds: Optional[float] = None) -> None:
         duration = (
@@ -570,6 +608,20 @@ class CheckpointState:
     last_processed_block_hash: Optional[str] = None
 
 
+def paths_alias(first: Path, second: Path) -> bool:
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return first.samefile(second)
+    except FileNotFoundError:
+        return False
+
+
+def instance_lock_path(path: Path) -> Path:
+    resolved = path.resolve()
+    return resolved.with_name(resolved.name + ".lock")
+
+
 @contextmanager
 def scanner_instance_lock(checkpoint_path: Path) -> Iterator[None]:
     """Prevent separate scanner processes from corrupting shared checkpoint/output.
@@ -577,8 +629,7 @@ def scanner_instance_lock(checkpoint_path: Path) -> Iterator[None]:
     Use an OS advisory lock, not a removable PID/sentinel file: a crash releases
     the OS lock automatically, and retaining the lock file avoids unlink races.
     """
-    resolved = checkpoint_path.resolve()
-    lock_path = resolved.with_name(resolved.name + ".lock")
+    lock_path = instance_lock_path(checkpoint_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as handle:
         try:
@@ -607,6 +658,29 @@ def scanner_instance_lock(checkpoint_path: Path) -> Iterator[None]:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+async def finish_file_io(
+    function: Callable[..., Any], *args: Any, on_success: Optional[Callable[[], None]] = None
+) -> Any:
+    """Never release a file lock while a cancelled thread is still writing."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        result = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+        # Propagate any write error rather than reporting a clean shutdown.
+        task.result()
+        if on_success is not None:
+            on_success()
+        raise
+    if on_success is not None:
+        on_success()
+    return result
 
 
 def _fsync_directory_sync(path: Path) -> None:
@@ -657,21 +731,54 @@ def _atomic_json_write_sync(path: Path, payload: Mapping[str, Any], fsync: bool)
 
 
 def _append_lines_sync(path: Path, lines: list[str], fsync: bool) -> None:
+    if not lines:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    existed = path.exists()
-    with path.open("a+b") as handle:
-        # A manually edited or interrupted output might lack its final newline.
-        # Never concatenate the next contract address onto that partial line.
-        if handle.seek(0, os.SEEK_END):
+    payload = ("\n".join(lines) + "\n").encode("ascii")
+    # Use an unbuffered handle so a failed flush cannot replay buffered bytes
+    # after we truncate the failed append. The process owns the output lock.
+    with path.open("a+b", buffering=0) as handle:
+        original_size = handle.seek(0, os.SEEK_END)
+        if original_size:
             handle.seek(-1, os.SEEK_END)
             if handle.read(1) != b"\n":
-                handle.write(b"\n")
-        handle.write(("\n".join(lines) + "\n").encode("ascii"))
-        handle.flush()
-        if fsync:
+                payload = b"\n" + payload
+        try:
+            remaining = memoryview(payload)
+            while remaining:
+                written = handle.write(remaining)
+                if not written:
+                    raise OSError("Short contract file write")
+                remaining = remaining[written:]
+            if fsync:
+                os.fsync(handle.fileno())
+                # Also covers a previous interrupted creation of this file.
+                _fsync_directory_sync(path.parent)
+        except OSError:
+            # Keep retries idempotent for recoverable write/fsync failures.
+            handle.truncate(original_size)
+            if fsync:
+                os.fsync(handle.fileno())
+            raise
+
+
+def sync_existing_output(path: Path) -> None:
+    """Make already discovered lines durable before they can be checkpointed."""
+    try:
+        with path.open("r+b") as handle:
             os.fsync(handle.fileno())
-    if fsync and not existed:
-        _fsync_directory_sync(path.parent)
+    except FileNotFoundError:
+        return
+    _fsync_directory_sync(path.parent)
+
+
+def checkpoint_integer(value: Any) -> int:
+    # Legacy files may contain decimal strings; never truncate floats or bools.
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        return int(value)
+    raise ValueError("Checkpoint integer field is not an integer")
 
 
 class Checkpoint:
@@ -684,8 +791,6 @@ class Checkpoint:
         self.logger = logger
 
     def load(self) -> Optional[CheckpointState]:
-        if not self.path.exists():
-            return None
         try:
             with self.path.open("r", encoding="utf-8") as handle:
                 payload = json.load(handle)
@@ -693,19 +798,19 @@ class Checkpoint:
             if not isinstance(payload, dict):
                 raise ValueError("checkpoint root must be an object")
 
-            version = int(payload.get("version", 1))
+            version = checkpoint_integer(payload.get("version", 1))
             if version not in {1, 2, 3}:
                 raise ValueError(f"unsupported checkpoint version {version}")
 
             if version >= 3:
-                checkpoint_chain_id = int(payload["chain_id"])
+                checkpoint_chain_id = checkpoint_integer(payload["chain_id"])
                 if checkpoint_chain_id != self.chain_id:
                     raise ValueError(
                         f"checkpoint chain_id={checkpoint_chain_id} does not match "
                         f"configured CHAIN_ID={self.chain_id}"
                     )
 
-            block = int(payload["last_processed_block"])
+            block = checkpoint_integer(payload["last_processed_block"])
             if block < 0:
                 raise ValueError("negative block")
 
@@ -718,25 +823,14 @@ class Checkpoint:
 
             return CheckpointState(block, block_hash)
 
-        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            broken = self.path.with_name(f"{self.path.name}.broken.{stamp}")
-            self.logger.critical("Invalid checkpoint %s: %s", self.path, exc)
-            moved_to: Optional[Path] = None
-            try:
-                os.replace(self.path, broken)
-                moved_to = broken
-                self.logger.critical("Moved invalid checkpoint to %s", broken)
-            except OSError as move_exc:
-                self.logger.critical(
-                    "Could not preserve invalid checkpoint: %s", move_exc
-                )
-
-            detail = f"; preserved as {moved_to}" if moved_to else ""
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            # Never move the only checkpoint away: a second unattended restart
+            # would otherwise initialize at the head and silently skip blocks.
             raise RuntimeError(
-                f"Checkpoint {self.path} is invalid{detail}. Refusing to "
-                "initialize at the current head because that could skip blocks. "
-                "Restore/fix it, or delete it intentionally and set START_BLOCK."
+                f"Checkpoint {self.path} is invalid: {exc}. Left unchanged; "
+                "restore/fix it, or delete it intentionally and set START_BLOCK."
             ) from exc
 
     async def save(self, block: int, block_hash: Optional[str]) -> None:
@@ -747,7 +841,7 @@ class Checkpoint:
             "last_processed_block_hash": block_hash,
             "saved_at_utc": utc_now_iso(),
         }
-        await asyncio.to_thread(
+        await finish_file_io(
             _atomic_json_write_sync, self.path, payload, self.fsync
         )
 
@@ -788,9 +882,13 @@ class ContractWriter:
         # fails, the uncheckpointed batch will be replayed and the buffer remains
         # available for a final flush attempt.
         data = sorted(self.buffer)
-        await asyncio.to_thread(_append_lines_sync, self.path, data, self.fsync)
-        self.buffer.difference_update(data)
-        self.total_written += len(data)
+        def committed() -> None:
+            self.buffer.difference_update(data)
+            self.total_written += len(data)
+
+        await finish_file_io(
+            _append_lines_sync, self.path, data, self.fsync, on_success=committed
+        )
         self.logger.info(
             "Saved %d new contracts (session=%d)",
             len(data),
@@ -801,8 +899,6 @@ class ContractWriter:
 def load_contracts(paths: Iterable[Path], logger: logging.Logger) -> set[str]:
     result: set[str] = set()
     for path in paths:
-        if not path.exists():
-            continue
         before = len(result)
         try:
             with path.open("r", encoding="utf-8-sig") as handle:
@@ -813,7 +909,9 @@ def load_contracts(paths: Iterable[Path], logger: logging.Logger) -> set[str]:
             logger.info(
                 "Loaded %d contracts from %s", len(result) - before, path
             )
-        except OSError as exc:
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeError) as exc:
             raise RuntimeError(f"Cannot read {path}: {exc}") from exc
     return result
 
@@ -877,15 +975,21 @@ class EtherscanClient:
         self.logger = logger
 
     async def request(
-        self, module: str, action: str, **params: Any
-    ) -> Mapping[str, Any]:
-        last_error: Optional[BaseException] = None
+        self, module: str, action: str,
+        *, parser: Optional[Callable[[Mapping[str, Any]], Any]] = None,
+        **params: Any,
+    ) -> Any:
+        last_error = "unknown error"
 
         for attempt in range(1, self.config.max_retries + 1):
-            # Pick the key immediately before sending, not before waiting for
-            # the global limiter (its cooldown may change during that wait).
-            await self.limiter.acquire()
-            key = await self.keys.acquire()
+            # Do not let workers consume rate tokens while every key is cooling
+            # down: otherwise they all send at once when a key becomes ready.
+            while True:
+                await self.keys.wait_ready()
+                await self.limiter.acquire()
+                key = await self.keys.try_acquire()
+                if key is not None:
+                    break
             query = {
                 "chainid": str(self.config.chain_id),
                 "module": module,
@@ -899,33 +1003,26 @@ class EtherscanClient:
             }
 
             delay = 0.0
+            retry_after = None
             try:
+                await self.stats.inc(requests=1)
                 async with self.session.get(
-                    self.config.base_url, params=query
+                    self.config.base_url, params=query, allow_redirects=False
                 ) as response:
-                    await self.stats.inc(requests=1)
                     retry_after = self._retry_after(
                         response.headers.get("Retry-After")
                     )
-                    body = await response.text()
-
                     if response.status == 429:
                         raise RateLimitError("HTTP 429", retry_after)
                     if response.status in {408, 425} or response.status >= 500:
-                        raise RetryableAPIError(
-                            f"HTTP {response.status}: {body[:160]}"
-                        )
-                    if response.status >= 400:
-                        raise PermanentAPIError(
-                            f"HTTP {response.status}: {body[:300]}"
-                        )
+                        raise RetryableAPIError(f"HTTP {response.status}")
+                    if not 200 <= response.status < 300:
+                        raise PermanentAPIError(f"HTTP {response.status}")
 
                     try:
-                        data = json.loads(body)
-                    except json.JSONDecodeError as exc:
-                        raise RetryableAPIError(
-                            f"Invalid JSON: {body[:160]}"
-                        ) from exc
+                        data = json.loads(await response.read())
+                    except (json.JSONDecodeError, UnicodeError):
+                        raise RetryableAPIError("Invalid JSON response") from None
                     if not isinstance(data, dict):
                         raise RetryableAPIError("API returned non-object JSON")
 
@@ -934,18 +1031,18 @@ class EtherscanClient:
                             module == "account" and action == "tokennfttx"
                         ),
                     )
-                    return data
+                return data if parser is None else parser(data)
 
             except RateLimitError as exc:
-                last_error = exc
+                last_error = self._safe_error(exc)
                 await self.stats.inc(rate_limits=1)
                 if attempt < self.config.max_retries:
                     await self.stats.inc(retries=1)
 
                 cooldown = (
-                    exc.retry_after
-                    if exc.retry_after is not None
-                    else self.config.api_key_cooldown_sec
+                    exc.retry_after if exc.retry_after is not None else
+                    retry_after if retry_after is not None else
+                    self.config.api_key_cooldown_sec
                 )
                 await self.keys.cooldown(key, cooldown)
 
@@ -963,12 +1060,12 @@ class EtherscanClient:
                 )
                 delay = 0.0
 
-            except PermanentAPIError:
+            except PermanentAPIError as exc:
                 await self.stats.inc(errors=1)
-                raise
+                raise PermanentAPIError(self._safe_error(exc)) from None
 
             except (aiohttp.ClientError, asyncio.TimeoutError, RetryableAPIError) as exc:
-                last_error = exc
+                last_error = self._safe_error(exc)
                 await self.stats.inc(errors=1)
                 if attempt < self.config.max_retries:
                     await self.stats.inc(retries=1)
@@ -977,14 +1074,16 @@ class EtherscanClient:
                     self.config.min_backoff,
                     self.config.max_backoff,
                 )
+                if retry_after is not None:
+                    delay = max(delay, retry_after)
                 self.logger.warning(
-                    "%s.%s failed (%s), retry %d/%d in %.2fs",
+                    "%s.%s failed (%s), attempt %d/%d; next delay %.2fs",
                     module,
                     action,
-                    exc,
+                    last_error,
                     attempt,
                     self.config.max_retries,
-                    delay,
+                    delay if attempt < self.config.max_retries else 0.0,
                 )
 
             if attempt < self.config.max_retries and delay > 0:
@@ -994,6 +1093,15 @@ class EtherscanClient:
             f"{module}.{action} failed after {self.config.max_retries} "
             f"attempts: {last_error}"
         )
+
+    def _safe_error(self, exc: BaseException) -> str:
+        # aiohttp exception messages may contain the request URL and API key.
+        if isinstance(exc, (aiohttp.ClientError, asyncio.TimeoutError)):
+            return type(exc).__name__
+        message = str(exc)
+        for key in self.config.api_keys:
+            message = re.sub(re.escape(key), "[redacted]", message, flags=re.IGNORECASE)
+        return message[:300]
 
     @staticmethod
     def _retry_after(value: Optional[str]) -> Optional[float]:
@@ -1040,16 +1148,16 @@ class EtherscanClient:
         if (isinstance(error, dict) and error.get("code") in (429, -32005)) or any(
             marker in combined for marker in self.RATE_LIMIT_MARKERS
         ):
-            raise RateLimitError(combined[:240] or "API rate limit")
+            raise RateLimitError(combined or "API rate limit")
         if any(marker in combined for marker in self.TRANSIENT_MARKERS):
-            raise RetryableAPIError(combined[:240])
+            raise RetryableAPIError(combined)
 
         if error is not None:
             raise RetryableAPIError(f"JSON-RPC error: {error!r}")
 
         is_empty_account = allow_empty_account and self._is_empty_account_result(data)
         if str(data.get("status", "")) == "0" and not is_empty_account:
-            raise PermanentAPIError(f"Etherscan API error: {combined[:300]}")
+            raise PermanentAPIError(f"Etherscan API error: {combined}")
 
         if result is None and not is_empty_account:
             raise RetryableAPIError("API response has no result")
@@ -1060,39 +1168,33 @@ class EtherscanClient:
         message = str(data.get("message", "")).strip().lower()
         # Do not stringify an entire successful NFT transfer page.
         result_text = result.strip().lower() if isinstance(result, str) else ""
+        status = str(data.get("status", ""))
         return (
             result in (None, "", []) and message == "no transactions found"
         ) or (
-            result == [] and message in {"", "ok"}
+            result == [] and status != "0" and message in {"", "ok"}
         ) or (
             result_text == "no transactions found"
             and message in {"", "ok", "no transactions found"}
         )
 
     async def latest_block(self) -> int:
-        data = await self.request("proxy", "eth_blockNumber")
-        result = data.get("result")
-        if not isinstance(result, str):
-            raise RetryableAPIError(
-                f"Invalid latest block result: {result!r}"
-            )
-        try:
-            value = int(result, 16)
-        except ValueError as exc:
-            raise RetryableAPIError(
-                f"Invalid block hex: {result!r}"
-            ) from exc
-        if value < 0:
-            raise RetryableAPIError(f"Negative latest block: {value}")
+        return await self.request("proxy", "eth_blockNumber", parser=self._parse_latest)
+
+    @staticmethod
+    def _parse_latest(data: Mapping[str, Any]) -> int:
+        value = parse_hex_quantity(data.get("result"))
+        if value is None:
+            raise RetryableAPIError("Invalid latest block quantity")
         return value
 
     async def block_hash(self, block_number: int) -> str:
-        data = await self.request(
-            "proxy",
-            "eth_getBlockByNumber",
-            tag=f"0x{block_number:x}",
-            boolean="false",
+        return await self.request(
+            "proxy", "eth_getBlockByNumber", tag=f"0x{block_number:x}",
+            boolean="false", parser=lambda data: self._parse_block_hash(data, block_number),
         )
+
+    def _parse_block_hash(self, data: Mapping[str, Any], block_number: int) -> str:
         block = data.get("result")
         if block is None:
             raise RetryableAPIError(
@@ -1113,21 +1215,15 @@ class EtherscanClient:
 
     @staticmethod
     def _block_number(block: Mapping[str, Any]) -> Optional[int]:
-        raw = block.get("number")
-        if not isinstance(raw, str) or not raw.startswith("0x"):
-            return None
-        try:
-            return int(raw, 16)
-        except ValueError:
-            return None
+        return parse_hex_quantity(block.get("number"))
 
     async def block_data(self, block_number: int) -> BlockData:
-        data = await self.request(
-            "proxy",
-            "eth_getBlockByNumber",
-            tag=f"0x{block_number:x}",
-            boolean="true",
+        return await self.request(
+            "proxy", "eth_getBlockByNumber", tag=f"0x{block_number:x}",
+            boolean="true", parser=lambda data: self._parse_block_data(data, block_number),
         )
+
+    def _parse_block_data(self, data: Mapping[str, Any], block_number: int) -> BlockData:
         block = data.get("result")
         if block is None:
             raise RetryableAPIError(
@@ -1176,7 +1272,9 @@ class EtherscanClient:
                     f"Block {block_number} contains a transaction with invalid from"
                 )
 
-            recipient_value = tx.get("to")
+            if "to" not in tx:
+                raise RetryableAPIError(f"Block {block_number} has a transaction missing to")
+            recipient_value = tx["to"]
             recipient = normalize_address(recipient_value)
             if recipient is not None:
                 addresses.add(recipient)
@@ -1195,68 +1293,52 @@ class EtherscanClient:
             parent_hash=parent_hash,
         )
 
+    @staticmethod
+    def _row_signature(row: Mapping[str, Any]) -> tuple[str, ...]:
+        return tuple(str(row.get(field, "")) for field in (
+            "blockNumber", "transactionIndex", "hash", "contractAddress",
+            "tokenID", "from", "to",
+        ))
+
+    def _parse_nft_page(
+        self, data: Mapping[str, Any], address: str, page: int,
+        seen: set[tuple[tuple[str, ...], tuple[str, ...], int]],
+    ) -> tuple[set[str], int]:
+        if self._is_empty_account_result(data):
+            return set(), 0
+        result = data.get("result")
+        if not isinstance(result, list):
+            raise RetryableAPIError(f"Invalid tokennfttx result for {address}")
+        if not result:
+            # An empty list with an unknown envelope is not a confirmed empty wallet.
+            raise RetryableAPIError(f"Unrecognized empty tokennfttx result for {address}")
+        contracts: set[str] = set()
+        for transfer in result:
+            if not isinstance(transfer, dict):
+                raise RetryableAPIError(f"tokennfttx returned a non-object row for {address}")
+            contract = normalize_address(transfer.get("contractAddress"))
+            if contract is None:
+                raise RetryableAPIError(f"tokennfttx returned an invalid contractAddress for {address}")
+            contracts.add(contract)
+        fingerprint = (self._row_signature(result[0]), self._row_signature(result[-1]), len(result))
+        if fingerprint in seen:
+            raise RetryableAPIError(f"Pagination loop detected for {address} at page {page}")
+        seen.add(fingerprint)
+        return contracts, len(result)
+
     async def nft_contracts_for_address(self, address: str) -> set[str]:
         contracts: set[str] = set()
-        seen_page_fingerprints: set[tuple[str, str, int]] = set()
-
+        seen: set[tuple[tuple[str, ...], tuple[str, ...], int]] = set()
         for page in range(1, self.config.nft_tx_pages + 1):
-            data = await self.request(
-                "account",
-                "tokennfttx",
-                address=address,
-                page=page,
-                offset=self.config.nft_tx_offset,
-                sort="desc",
+            page_contracts, count = await self.request(
+                "account", "tokennfttx", address=address, page=page,
+                offset=self.config.nft_tx_offset, sort="desc",
+                parser=lambda data: self._parse_nft_page(data, address, page, seen),
             )
             await self.stats.inc(nft_pages=1)
-
-            result = data.get("result")
-            if self._is_empty_account_result(data):
+            contracts.update(page_contracts)
+            if count < self.config.nft_tx_offset:
                 break
-            if not isinstance(result, list):
-                raise RetryableAPIError(
-                    f"Invalid tokennfttx result for {address}: "
-                    f"{type(result).__name__}"
-                )
-
-            if result:
-                def row_signature(row: Any) -> str:
-                    if not isinstance(row, dict):
-                        return repr(row)[:200]
-                    return "|".join(
-                        str(row.get(field, ""))
-                        for field in (
-                            "blockNumber", "transactionIndex", "hash",
-                            "contractAddress", "tokenID", "from", "to",
-                        )
-                    )
-
-                fingerprint = (
-                    row_signature(result[0]),
-                    row_signature(result[-1]),
-                    len(result),
-                )
-                if fingerprint in seen_page_fingerprints:
-                    raise RetryableAPIError(
-                        f"Pagination loop detected for {address} at page {page}"
-                    )
-                seen_page_fingerprints.add(fingerprint)
-
-            for transfer in result:
-                if not isinstance(transfer, dict):
-                    raise RetryableAPIError(
-                        f"tokennfttx returned a non-object row for {address}"
-                    )
-                contract = normalize_address(transfer.get("contractAddress"))
-                if contract is None:
-                    raise RetryableAPIError(
-                        f"tokennfttx returned an invalid contractAddress for {address}"
-                    )
-                contracts.add(contract)
-
-            if len(result) < self.config.nft_tx_offset:
-                break
-
         return contracts
 
 
@@ -1271,9 +1353,18 @@ class WorkerFailureMonitor:
     def __init__(self) -> None:
         loop = asyncio.get_running_loop()
         self.future: asyncio.Future[None] = loop.create_future()
+        self.tasks: list[asyncio.Task[None]] = []
 
     def watch(self, task: asyncio.Task[None]) -> None:
+        self.tasks.append(task)
         task.add_done_callback(self._on_done)
+
+    def check_completed_tasks(self) -> None:
+        # queue.task_done() can wake a join before task callbacks run.
+        for task in self.tasks:
+            if task.done():
+                self._on_done(task)
+        self.raise_if_failed()
 
     def _on_done(self, task: asyncio.Task[None]) -> None:
         if self.future.done():
@@ -1321,6 +1412,21 @@ class WorkerFailureMonitor:
 
     async def wait(self) -> None:
         await asyncio.shield(self.future)
+
+
+async def guarded_producer_request(
+    operation: Any, monitor: WorkerFailureMonitor,
+) -> Any:
+    """Abort a pending producer API call when an address worker fails."""
+    task = asyncio.create_task(operation)
+    try:
+        await asyncio.wait({task, monitor.future}, return_when=asyncio.FIRST_COMPLETED)
+        monitor.check_completed_tasks()
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def guarded_queue_put(
@@ -1396,7 +1502,7 @@ async def wait_for_queue_or_worker_failure(
 
         if join_task in done:
             await join_task
-            monitor.raise_if_failed()
+            monitor.check_completed_tasks()
             return
 
         await monitor_task
@@ -1493,7 +1599,7 @@ async def verify_checkpoint(
 
     if state.last_processed_block_hash is None:
         logger.warning(
-            "Checkpoint has no block hash (legacy v1); reorg verification will "
+            "Checkpoint has no block hash; reorg verification will "
             "become active after the next successful checkpoint."
         )
         return
@@ -1517,14 +1623,21 @@ async def verify_checkpoint(
 async def run(config: Config) -> None:
     """Run exactly one scanner against a checkpoint and its contract files."""
     config.validate()
-    with scanner_instance_lock(config.checkpoint_file):
+    config = replace(
+        config, checkpoint_file=config.checkpoint_file.resolve(),
+        output_file=config.output_file.resolve(),
+        known_contracts_file=config.known_contracts_file.resolve(),
+    )
+    with ExitStack() as stack:
+        for path in sorted((config.checkpoint_file, config.output_file), key=str):
+            stack.enter_context(scanner_instance_lock(path))
         await _run_locked(config)
 
 
 async def _run_locked(config: Config) -> None:
     logger = setup_logging(config.log_level)
     logger.info(
-        "Starting NFT Scanner v8: chain=%d workers=%d rps=%.2f "
+        "Starting NFT Scanner v9: chain=%d workers=%d rps=%.2f "
         "confirmations=%d keys=%d pages=%d",
         config.chain_id,
         config.workers,
@@ -1536,32 +1649,6 @@ async def _run_locked(config: Config) -> None:
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
-
-    def request_shutdown() -> None:
-        if not stop_event.is_set():
-            logger.warning("Shutdown requested")
-            stop_event.set()
-
-    installed_signals: list[signal.Signals] = []
-    fallback_signals: dict[signal.Signals, Any] = {}
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, request_shutdown)
-            installed_signals.append(sig)
-        except (NotImplementedError, RuntimeError, ValueError):
-            # Proactor/Selector event loops on Windows do not implement
-            # add_signal_handler. Install a synchronous fallback instead.
-            try:
-                previous = signal.getsignal(sig)
-                signal.signal(
-                    sig,
-                    lambda _signum, _frame: loop.call_soon_threadsafe(
-                        request_shutdown
-                    ),
-                )
-                fallback_signals[sig] = previous
-            except (OSError, ValueError):
-                pass  # Signals are only configurable on the main thread.
 
     queue: asyncio.Queue[str] = asyncio.Queue(
         maxsize=config.address_queue_size
@@ -1618,8 +1705,49 @@ async def _run_locked(config: Config) -> None:
     }
 
     final_snapshot: Optional[dict[str, float | int]] = None
+    owner_task = asyncio.current_task()
+    assert owner_task is not None
+    deadline: Optional[asyncio.TimerHandle] = None
+    forced_shutdown = False
+
+    def force_shutdown() -> None:
+        nonlocal forced_shutdown
+        forced_shutdown = True
+        logger.warning("Shutdown grace period expired; uncommitted blocks will replay")
+        owner_task.cancel()
+
+    def request_shutdown() -> None:
+        nonlocal deadline
+        if not stop_event.is_set():
+            logger.warning("Shutdown requested (grace period %.1fs)", config.shutdown_grace_period)
+            stop_event.set()
+            deadline = loop.call_later(config.shutdown_grace_period, force_shutdown)
+
+    installed_signals: list[signal.Signals] = []
+    previous_signals: dict[signal.Signals, Any] = {}
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        previous = signal.getsignal(sig)
+        try:
+            loop.add_signal_handler(sig, request_shutdown)
+            installed_signals.append(sig)
+            previous_signals[sig] = previous
+        except (NotImplementedError, RuntimeError, ValueError):
+            # Proactor/Selector event loops on Windows do not implement
+            # add_signal_handler. Install a synchronous fallback instead.
+            try:
+                signal.signal(
+                    sig,
+                    lambda _signum, _frame: loop.call_soon_threadsafe(
+                        request_shutdown
+                    ),
+                )
+                previous_signals[sig] = previous
+            except (OSError, ValueError):
+                pass  # Signals are only configurable on the main thread.
 
     try:
+        if config.fsync_writes:
+            await finish_file_io(sync_existing_output, config.output_file)
         async with aiohttp.ClientSession(
             connector=connector,
             timeout=timeout,
@@ -1657,40 +1785,23 @@ async def _run_locked(config: Config) -> None:
                 last_processed_hash = None
 
             monitor = WorkerFailureMonitor()
-            workers = [
-                asyncio.create_task(
-                    address_worker(
-                        i + 1,
-                        queue,
-                        client,
-                        seen_contracts,
-                        seen_lock,
-                        empty_wallets,
-                        in_flight,
-                        writer,
-                        stats,
-                        logger,
-                    ),
-                    name=f"address-worker-{i + 1}",
-                )
-                for i in range(config.workers)
-            ]
-            for task in workers:
-                monitor.watch(task)
-
-            stats_task = asyncio.create_task(
-                stats.log_loop(
-                    config.stats_interval,
-                    logger,
-                    queue,
-                    in_flight,
-                    empty_wallets,
-                    keys,
-                ),
-                name="stats",
-            )
-
+            workers: list[asyncio.Task[None]] = []
+            stats_task: Optional[asyncio.Task[None]] = None
             try:
+                for i in range(config.workers):
+                    task = asyncio.create_task(
+                        address_worker(
+                            i + 1, queue, client, seen_contracts, seen_lock,
+                            empty_wallets, in_flight, writer, stats, logger,
+                        ),
+                        name=f"address-worker-{i + 1}",
+                    )
+                    workers.append(task)
+                    monitor.watch(task)
+                stats_task = asyncio.create_task(
+                    stats.log_loop(config.stats_interval, logger, queue, in_flight, empty_wallets, keys),
+                    name="stats",
+                )
                 while not stop_event.is_set():
                     monitor.raise_if_failed()
 
@@ -1698,7 +1809,7 @@ async def _run_locked(config: Config) -> None:
                         latest = await client.latest_block()
                     except PermanentAPIError:
                         raise
-                    except Exception as exc:
+                    except RetryableAPIError as exc:
                         monitor.raise_if_failed()
                         logger.error(
                             "Cannot obtain latest block: %s",
@@ -1717,8 +1828,7 @@ async def _run_locked(config: Config) -> None:
                         # automatically initialized scanner is reorg-verifiable.
                         try:
                             safe_hash = await client.block_hash(safe_head)
-                            await checkpoint.save(safe_head, safe_hash)
-                        except Exception as exc:
+                        except RetryableAPIError as exc:
                             logger.error(
                                 "Cannot initialize checkpoint at safe head %d: %s",
                                 safe_head,
@@ -1730,6 +1840,7 @@ async def _run_locked(config: Config) -> None:
                             )
                             continue
 
+                        await checkpoint.save(safe_head, safe_hash)
                         last_processed = safe_head
                         last_processed_hash = safe_hash
                         logger.info(
@@ -1744,6 +1855,9 @@ async def _run_locked(config: Config) -> None:
                         continue
 
                     if latest < last_processed:
+                        if state is None and last_processed_hash is None and config.start_block > 0:
+                            await sleep_or_stop(stop_event, config.block_poll_interval)
+                            continue
                         raise RuntimeError(
                             f"Latest chain head {latest} is behind checkpoint "
                             f"{last_processed}; refusing to continue."
@@ -1782,10 +1896,12 @@ async def _run_locked(config: Config) -> None:
                         monitor.raise_if_failed()
 
                         try:
-                            block = await client.block_data(block_number)
+                            block = await guarded_producer_request(
+                                client.block_data(block_number), monitor,
+                            )
                         except PermanentAPIError:
                             raise
-                        except Exception as exc:
+                        except RetryableAPIError as exc:
                             logger.error(
                                 "Block %d was not processed and will be retried: %s",
                                 block_number,
@@ -1882,6 +1998,13 @@ async def _run_locked(config: Config) -> None:
                             monitor,
                         )
                         await writer.flush()
+                        if config.verify_checkpoint_hash:
+                            canonical_hash = await client.block_hash(batch_last)
+                            if canonical_hash != batch_last_hash:
+                                raise RuntimeError(
+                                    f"Chain reorg before checkpoint at block {batch_last}; "
+                                    "refusing to commit a noncanonical batch"
+                                )
                         await checkpoint.save(
                             batch_last,
                             batch_last_hash,
@@ -1901,53 +2024,42 @@ async def _run_locked(config: Config) -> None:
 
             finally:
                 stop_event.set()
-                logger.info(
-                    "Stopping producer; draining %d queued addresses",
-                    queue.qsize(),
-                )
-
+                logger.info("Stopping producer; %d queued addresses", queue.qsize())
                 try:
-                    try:
-                        await wait_for_queue_or_worker_failure(
-                            queue,
-                            monitor,
-                        )
-                    except Exception as exc:
-                        # A failed worker means the current uncheckpointed work
-                        # will replay on restart. Still persist discoveries that
-                        # are already buffered.
-                        logger.error(
-                            "Queue did not drain cleanly during shutdown: %s",
-                            exc,
-                        )
-
-                    try:
-                        await writer.flush()
-                    except Exception as exc:
-                        logger.critical(
-                            "Final contract flush failed: %s",
-                            exc,
-                            exc_info=True,
-                        )
+                    # On fatal errors do not spend time on work that cannot be
+                    # checkpointed. On normal shutdown drain up to the deadline.
+                    if sys.exc_info()[0] is None and not forced_shutdown:
+                        await wait_for_queue_or_worker_failure(queue, monitor)
                 finally:
-                    stats_task.cancel()
-                    for task in workers:
+                    if deadline is not None:
+                        deadline.cancel()
+                    tasks = [*workers]
+                    if stats_task is not None:
+                        tasks.append(stats_task)
+                    for task in tasks:
                         task.cancel()
-                    await asyncio.gather(
-                        *workers,
-                        stats_task,
-                        return_exceptions=True,
-                    )
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    # No worker can mutate the buffer now. A failed final flush
+                    # must propagate and produce a nonzero process exit status.
+                    await writer.flush()
 
             final_snapshot = await stats.snapshot()
 
+    except asyncio.CancelledError:
+        if not forced_shutdown:
+            raise
+        logger.info("Stopped without committing unfinished work")
     finally:
+        if deadline is not None:
+            deadline.cancel()
+        if not connector.closed:
+            await connector.close()
         for sig in installed_signals:
             try:
                 loop.remove_signal_handler(sig)
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
-        for sig, previous in fallback_signals.items():
+        for sig, previous in previous_signals.items():
             try:
                 signal.signal(sig, previous)
             except (OSError, ValueError):
