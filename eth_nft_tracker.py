@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """
-NFT Scanner v9 — crash-safe asynchronous Etherscan V2 scanner.
+NFT Scanner v9.1 — crash-safe asynchronous Etherscan V2 scanner.
 
 Scans confirmed blocks, extracts top-level transaction participants, requests
 recent ERC-721 transfers for those addresses, and appends newly discovered NFT
 contract addresses to a text file.
+
+Notable v9.1 improvements:
+- Interrupts idle producer requests immediately on shutdown.
+- Rejects non-regular data/lock paths and ambiguous API success envelopes.
+- Retries malformed JSON payloads and temporary batch-tip verification failures.
+- Invalidates newly cached empty wallets when batch-tip verification fails.
 
 Notable v9 improvements:
 - Keeps invalid checkpoints in place so every restart fails safely.
@@ -72,6 +78,7 @@ import os
 import random
 import re
 import signal
+import stat
 import sys
 import tempfile
 from collections import OrderedDict
@@ -185,7 +192,7 @@ class Config:
     verify_checkpoint_hash: bool = True
 
     log_level: str = "INFO"
-    user_agent: str = "NFTScanner/9.0 (+aiohttp; Etherscan-V2)"
+    user_agent: str = "NFTScanner/9.1 (+aiohttp; Etherscan-V2)"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -311,12 +318,19 @@ class Config:
         output_path = self.output_file.resolve()
         known_path = self.known_contracts_file.resolve()
         lock_paths = [instance_lock_path(p) for p in (checkpoint_path, output_path)]
+        for path in (checkpoint_path, output_path, known_path, *lock_paths):
+            try:
+                mode = path.stat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(mode):
+                raise ValueError(f"Scanner path must be a regular file: {path}")
         # Two hard-linked paths to the same mutable file have different lock
         # names. Refuse them rather than claim cross-process exclusion.
-        for path in (checkpoint_path, output_path):
+        for path in (checkpoint_path, output_path, *lock_paths):
             try:
-                if path.stat().st_nlink > 1 and path.is_file():
-                    raise ValueError(f"Mutable scanner file must not have hard links: {path}")
+                if path.is_symlink() or path.stat().st_nlink > 1:
+                    raise ValueError(f"Mutable scanner file or lock must not have aliases: {path}")
             except FileNotFoundError:
                 pass
         if paths_alias(checkpoint_path, output_path) or paths_alias(checkpoint_path, known_path):
@@ -435,6 +449,10 @@ class ExpiringLRUSet:
         self._expiry_order[key] = expires_at
         self._expiry_order.move_to_end(key)
         self._prune(now)
+
+    def discard(self, key: str) -> None:
+        self._data.pop(key, None)
+        self._expiry_order.pop(key, None)
 
     def _prune(self, now: Optional[float] = None) -> None:
         now = monotonic() if now is None else now
@@ -781,6 +799,15 @@ def checkpoint_integer(value: Any) -> int:
     raise ValueError("Checkpoint integer field is not an integer")
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate checkpoint field: {key!r}")
+        result[key] = value
+    return result
+
+
 class Checkpoint:
     def __init__(
         self, path: Path, fsync: bool, chain_id: int, logger: logging.Logger
@@ -793,7 +820,7 @@ class Checkpoint:
     def load(self) -> Optional[CheckpointState]:
         try:
             with self.path.open("r", encoding="utf-8") as handle:
-                payload = json.load(handle)
+                payload = json.load(handle, object_pairs_hook=_unique_json_object)
 
             if not isinstance(payload, dict):
                 raise ValueError("checkpoint root must be an object")
@@ -825,7 +852,7 @@ class Checkpoint:
 
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, TypeError, KeyError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
             # Never move the only checkpoint away: a second unattended restart
             # would otherwise initialize at the head and silently skip blocks.
             raise RuntimeError(
@@ -882,6 +909,7 @@ class ContractWriter:
         # fails, the uncheckpointed batch will be replayed and the buffer remains
         # available for a final flush attempt.
         data = sorted(self.buffer)
+
         def committed() -> None:
             self.buffer.difference_update(data)
             self.total_written += len(data)
@@ -898,7 +926,12 @@ class ContractWriter:
 
 def load_contracts(paths: Iterable[Path], logger: logging.Logger) -> set[str]:
     result: set[str] = set()
+    visited: set[Path] = set()
     for path in paths:
+        resolved = path.resolve()
+        if resolved in visited:
+            continue
+        visited.add(resolved)
         before = len(result)
         try:
             with path.open("r", encoding="utf-8-sig") as handle:
@@ -1021,7 +1054,7 @@ class EtherscanClient:
 
                     try:
                         data = json.loads(await response.read())
-                    except (json.JSONDecodeError, UnicodeError):
+                    except (ValueError, RecursionError):
                         raise RetryableAPIError("Invalid JSON response") from None
                     if not isinstance(data, dict):
                         raise RetryableAPIError("API returned non-object JSON")
@@ -1155,8 +1188,11 @@ class EtherscanClient:
         if error is not None:
             raise RetryableAPIError(f"JSON-RPC error: {error!r}")
 
+        status = str(data.get("status", ""))
+        if "status" in data and status not in {"0", "1"}:
+            raise RetryableAPIError("API response has an invalid status")
         is_empty_account = allow_empty_account and self._is_empty_account_result(data)
-        if str(data.get("status", "")) == "0" and not is_empty_account:
+        if status == "0" and not is_empty_account:
             raise PermanentAPIError(f"Etherscan API error: {combined}")
 
         if result is None and not is_empty_account:
@@ -1309,6 +1345,9 @@ class EtherscanClient:
         result = data.get("result")
         if not isinstance(result, list):
             raise RetryableAPIError(f"Invalid tokennfttx result for {address}")
+        message = str(data.get("message", "")).strip().lower()
+        if message not in {"", "ok"}:
+            raise RetryableAPIError(f"Unrecognized tokennfttx success message for {address}")
         if not result:
             # An empty list with an unknown envelope is not a confirmed empty wallet.
             raise RetryableAPIError(f"Unrecognized empty tokennfttx result for {address}")
@@ -1415,18 +1454,40 @@ class WorkerFailureMonitor:
 
 
 async def guarded_producer_request(
-    operation: Any, monitor: WorkerFailureMonitor,
+    operation: Any,
+    monitor: WorkerFailureMonitor,
+    stop_event: Optional[asyncio.Event] = None,
 ) -> Any:
-    """Abort a pending producer API call when an address worker fails."""
+    """Return None on shutdown or abort immediately if an address worker fails.
+
+    Only use stop_event for requests whose results are not needed to finish
+    a checkpoint already in progress.
+    """
     task = asyncio.create_task(operation)
+    stop_task = (
+        asyncio.create_task(stop_event.wait())
+        if stop_event is not None else None
+    )
+    pending = {task, monitor.future}
+    if stop_task is not None:
+        pending.add(stop_task)
     try:
-        await asyncio.wait({task, monitor.future}, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
         monitor.check_completed_tasks()
+        if stop_event is not None and stop_event.is_set():
+            # Do not suppress a permanent error that has already occurred.
+            if task.done():
+                return await task
+            return None
         return await task
     finally:
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        owned = [task]
+        if stop_task is not None:
+            owned.append(stop_task)
+        for child in owned:
+            if not child.done():
+                child.cancel()
+        await asyncio.gather(*owned, return_exceptions=True)
 
 
 async def guarded_queue_put(
@@ -1637,7 +1698,7 @@ async def run(config: Config) -> None:
 async def _run_locked(config: Config) -> None:
     logger = setup_logging(config.log_level)
     logger.info(
-        "Starting NFT Scanner v9: chain=%d workers=%d rps=%.2f "
+        "Starting NFT Scanner v9.1: chain=%d workers=%d rps=%.2f "
         "confirmations=%d keys=%d pages=%d",
         config.chain_id,
         config.workers,
@@ -1806,7 +1867,11 @@ async def _run_locked(config: Config) -> None:
                     monitor.raise_if_failed()
 
                     try:
-                        latest = await client.latest_block()
+                        latest = await guarded_producer_request(
+                            client.latest_block(), monitor, stop_event,
+                        )
+                        if latest is None or stop_event.is_set():
+                            break
                     except PermanentAPIError:
                         raise
                     except RetryableAPIError as exc:
@@ -1827,7 +1892,11 @@ async def _run_locked(config: Config) -> None:
                         # Establish both number and canonical hash, so even an
                         # automatically initialized scanner is reorg-verifiable.
                         try:
-                            safe_hash = await client.block_hash(safe_head)
+                            safe_hash = await guarded_producer_request(
+                                client.block_hash(safe_head), monitor, stop_event,
+                            )
+                            if safe_hash is None or stop_event.is_set():
+                                break
                         except RetryableAPIError as exc:
                             logger.error(
                                 "Cannot initialize checkpoint at safe head %d: %s",
@@ -1897,8 +1966,10 @@ async def _run_locked(config: Config) -> None:
 
                         try:
                             block = await guarded_producer_request(
-                                client.block_data(block_number), monitor,
+                                client.block_data(block_number), monitor, stop_event,
                             )
+                            if block is None or stop_event.is_set():
+                                break
                         except PermanentAPIError:
                             raise
                         except RetryableAPIError as exc:
@@ -1999,7 +2070,22 @@ async def _run_locked(config: Config) -> None:
                         )
                         await writer.flush()
                         if config.verify_checkpoint_hash:
-                            canonical_hash = await client.block_hash(batch_last)
+                            try:
+                                canonical_hash = await guarded_producer_request(
+                                    client.block_hash(batch_last), monitor,
+                                )
+                            except RetryableAPIError as exc:
+                                # The contracts already written remain valid discoveries,
+                                # but the checkpoint must not advance until verified.
+                                # Re-query newly cached empty wallets on batch replay.
+                                for address in batch_addresses:
+                                    empty_wallets.discard(address)
+                                logger.error(
+                                    "Cannot verify batch tip %d; replaying batch: %s",
+                                    batch_last, exc,
+                                )
+                                await sleep_or_stop(stop_event, config.block_poll_interval)
+                                continue
                             if canonical_hash != batch_last_hash:
                                 raise RuntimeError(
                                     f"Chain reorg before checkpoint at block {batch_last}; "
